@@ -58,3 +58,8 @@ class VenafiParsingError(VenafiError):
 
 class RetrieveCertificateTimeoutError(VenafiError):
     pass
+
+
+class EdgeEncryptionKeyError(VenafiError):
+    """Raised when a VSatellite edge encryption key can't be used to encrypt a key passphrase."""
+    pass
