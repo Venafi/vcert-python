@@ -13,13 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-import base64
 import re
 import time
 
 import requests
 import urllib.parse as urlparse
-from nacl.public import SealedBox
 
 from .common import (ZoneConfig, CertificateRequest, CommonConnection, Policy, RevocationRequest, get_ip_address,
                      log_errors, MIME_JSON, MIME_TEXT, MIME_ANY, CertField, KeyType, DEFAULT_TIMEOUT,
@@ -35,7 +33,8 @@ from .policy.pm_cloud import (build_policy_spec, validate_policy_spec, AccountDe
                               CertificateAuthorityDetails, CertificateAuthorityInfo, build_account_details,
                               build_app_create_request, build_team, get_cit_data_from_response, build_owner_json,
                               supported_rsa_key_sizes, supported_elliptic_curves)
-from .vaas_utils import AppDetails, OwnerIdsAndTypes, RecommendedSettings, EdgeEncryptionKey, zip_to_pem, value_matches_regex
+from .vaas_utils import (AppDetails, OwnerIdsAndTypes, RecommendedSettings, EdgeEncryptionKey, encrypt_for_edge_key,
+                         zip_to_pem, value_matches_regex)
 
 TOKEN_HEADER_NAME = "tppl-api-key"  # nosec
 APPLICATION_SERVER_TYPE_ID = "784938d1-ef0d-11eb-9461-7bb533ba575b"
@@ -497,7 +496,10 @@ class CloudConnection(CommonConnection):
         if cert_status.status == CertStatuses.ISSUED:
             request.cert_guid = cert_status.certificateIds[0]
             dek_info = self._get_dek_hash(request.cert_guid)
-            if dek_info and dek_info.public_key:
+            if dek_info:
+                # A certificate with a dekHash has a service generated private key. Its edge encryption
+                # key must be usable; otherwise EdgeEncryptionKeyError is raised rather than returning the
+                # certificate without its private key.
                 return self._retrieve_service_generated_cert(request, dek_info)
 
             url = URLS.CERTIFICATE_RETRIEVE.format(request.cert_guid)
@@ -1307,17 +1309,17 @@ class CloudConnection(CommonConnection):
         :param CertificateRequest request:
         :param EdgeEncryptionKey dek_info:
         :rtype: Certificate
+        :raises EdgeEncryptionKeyError: if the edge encryption key can't be used; no request is sent then.
         """
-        box = SealedBox(dek_info.public_key)
-        # SealedBox.encrypt requires bytes; request.key_password is a str (or None). Encode it so
+        # Encryption requires bytes; request.key_password is a str (or None). Encode it so
         # service-generated-CSR retrieval doesn't raise "TypeError: input message must be bytes".
         key_password = request.key_password or ""
         if isinstance(key_password, str):
             key_password = key_password.encode("utf-8")
-        encrypted_key_pass = box.encrypt(key_password)
+        encrypted_key_pass = encrypt_for_edge_key(key_password, dek_info)
         body = {
             'exportFormat': 'PEM',
-            'encryptedPrivateKeyPassphrase': base64.b64encode(encrypted_key_pass).decode('utf-8'),
+            'encryptedPrivateKeyPassphrase': encrypted_key_pass,
             'encryptedKeystorePassphrase': '',
             'certificateLabel': ''
         }

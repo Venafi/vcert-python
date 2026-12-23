@@ -2,6 +2,10 @@
 
 ## Version History
 
+#### 0.23.1
+* Fixed retrieval of service-generated private keys from CyberArk Certificate Manager, SaaS and NGTS when the VSatellite has a `VSAT_HPKE` encryption key, which failed with "The public key must be exactly 32 bytes long". The key passphrase is now encrypted according to the key's algorithm: HPKE (RFC 9180, DHKEM P-384, HKDF-SHA512, AES-256-GCM) for `VSAT_HPKE`, and the NaCl sealed box, as before, for `ED25519`
+* An edge encryption key with an unknown algorithm, the wrong size for its algorithm, or no usable key now fails with `EdgeEncryptionKeyError` before anything is sent, instead of an unrelated error or a certificate returned without its private key
+
 #### 0.23.0
 * Updated certifi to 2026.10.23 and require certifi 2026.10.19 or later, which no longer trusts emSign ECC Root CA - G3, the root of the compromised eMudhra intermediate CAs
 * Added NGTS workspace support: `NGTSConnection(workspace=...)`, `venafi_connection(workspace=...)` and `set_workspace()` scope every API and GraphQL request to a workspace via the `workspace_id` query parameter. A workspace is identified by its numeric ID, is independent of the zone, and is optional — omitting it leaves requests unchanged

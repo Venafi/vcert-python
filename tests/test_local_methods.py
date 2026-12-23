@@ -14,13 +14,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+import base64
 import json
 import logging
 import unittest
 from unittest import mock
 
 from cryptography import x509
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.backends import default_backend
+from cryptography.hazmat.primitives import hashes, hmac, hpke
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from nacl.public import PrivateKey, SealedBox
 
 from assets import POLICY_CLOUD1, POLICY_TPP1, EXAMPLE_CSR, EXAMPLE_CHAIN
 from vcert import (CloudConnection, KeyType, TPPConnection, CertificateRequest, ZoneConfig, CertField, FakeConnection,
@@ -31,12 +38,14 @@ from vcert.connection_cloud import (URLS, CSR_ATTR_CN, CSR_ATTR_SANS_BY_TYPE, CS
 from vcert.connection_ngts import (_parse_ngts_zone, _with_workspace_id, DEFAULT_API_URL, DEFAULT_TOKEN_URL,
                                    TRUSTED_TOKEN_HOST_SUFFIX)
 from vcert.errors import (ClientBadData, ServerUnexptedBehavior, VenafiError, VenafiConnectionError,
-                          CertificateRevokeError)
+                          CertificateRevokeError, EdgeEncryptionKeyError)
 from vcert.http_status import HTTPStatus
 from vcert.pem import parse_pem, Certificate
 from vcert.policy.pm_cloud import (CertificateAuthorityDetails, CertificateAuthorityInfo, build_policy_spec,
                                    validate_policy_spec, get_invalid_cloud_ec_value)
 from vcert.policy.policy_spec import DEFAULT_CA, Policy, PolicySpecification
+from vcert.vaas_utils import (EdgeEncryptionKey, encrypt_for_edge_key, _HpkeSuite, _HPKE_P384_SHA512_AES256GCM,
+                              _hpke_base_seal)
 
 pkcs12_enc_cert = """-----BEGIN CERTIFICATE-----
 MIICljCCAX6gAwIBAgIRAO8Qp6LUsgVDQrxHXX1LUV4wDQYJKoZIhvcNAQENBQAw
@@ -1146,42 +1155,34 @@ class TestLocalMethods(unittest.TestCase):
         self.assertNotIn("zone format", str(ctx.exception))
 
     def test_service_generated_retrieve_encodes_passphrase_to_bytes(self):
-        # Regression: SealedBox.encrypt requires bytes, but request.key_password is a str.
+        # Regression: the passphrase encryption requires bytes, but request.key_password is a str.
         # Without encoding, service-generated-CSR retrieval raised "TypeError: input message
         # must be bytes" (verified live on NGTS). The retrieve path is inherited from Cloud, so
-        # this also covers VaaS service-generated CSR.
+        # this also covers VaaS service-generated CSR. A real NaCl key pair is used, so the sent
+        # value must open to the passphrase bytes.
         conn = self._ngts_conn(access_token='t', token_url=None)
-        captured = {}
-
-        class _FakeBox:
-            def __init__(self, _pk):
-                pass
-
-            def encrypt(self, msg):
-                captured['type'] = type(msg).__name__
-                captured['msg'] = msg
-                return b'ciphertext'
-
-        dek = mock.Mock()
-        dek.public_key = b'pub'
+        private_key = PrivateKey.generate()
+        dek = EdgeEncryptionKey({'key': base64.b64encode(bytes(private_key.public_key)).decode('utf-8'),
+                                 'keyAlgorithm': "ED25519"})
         req = CertificateRequest(common_name="x.example.com", csr_origin=CSR_ORIGIN_SERVICE)
         req.key_password = "s3cret"
         req.cert_guid = "guid-1"
-        with mock.patch('vcert.connection_cloud.SealedBox', _FakeBox), \
-                mock.patch('vcert.connection_cloud.zip_to_pem', return_value=("CERT", "CHAIN", "KEY")), \
-                mock.patch.object(conn, '_post', return_value=(HTTPStatus.OK, b'zipdata')):
-            cert = conn._retrieve_service_generated_cert(req, dek)
-        self.assertEqual(captured['type'], 'bytes')      # not str -> no TypeError
-        self.assertEqual(captured['msg'], b"s3cret")
+
+        def retrieve():
+            with mock.patch('vcert.connection_cloud.zip_to_pem', return_value=("CERT", "CHAIN", "KEY")), \
+                    mock.patch.object(conn, '_post', return_value=(HTTPStatus.OK, b'zipdata')) as post:
+                cert = conn._retrieve_service_generated_cert(req, dek)
+            sent = post.call_args[1]['data']['encryptedPrivateKeyPassphrase']
+            return cert, SealedBox(private_key).decrypt(base64.b64decode(sent))
+
+        cert, passphrase = retrieve()
+        self.assertEqual(passphrase, b"s3cret")  # encrypted as bytes -> no TypeError
         self.assertEqual(cert.cert, "CERT")
 
         # None passphrase must not blow up either (encodes to empty bytes).
         req.key_password = None
-        with mock.patch('vcert.connection_cloud.SealedBox', _FakeBox), \
-                mock.patch('vcert.connection_cloud.zip_to_pem', return_value=("CERT", "CHAIN", "KEY")), \
-                mock.patch.object(conn, '_post', return_value=(HTTPStatus.OK, b'zipdata')):
-            conn._retrieve_service_generated_cert(req, dek)
-        self.assertEqual(captured['msg'], b"")
+        _, passphrase = retrieve()
+        self.assertEqual(passphrase, b"")
 
     # -- Cloud / NGTS renew key handling (offline) --------------------------------------------
     #
@@ -1436,3 +1437,442 @@ class TestLocalMethods(unittest.TestCase):
         self.assertEqual(args[0], "https://api.strata.paloaltonetworks.com/ngts/graphql")
         self.assertEqual(kwargs['headers']['Authorization'], "Bearer t")
         self.assertEqual(kwargs['json']['operationName'], "RevokeCertificateRequest")
+
+
+# -- Edge encryption keys (offline) -----------------------------------------------------------------
+#
+# The key passphrase of a service generated private key is encrypted for the VSatellite that owns the
+# edge encryption key: a NaCl sealed box for ED25519 keys, HPKE (RFC 9180) for VSAT_HPKE keys.
+
+_TEST_COMPANY_ID = "5c8f6a1e-2b3d-11ee-8000-000000000001"
+_P384_ENC_LENGTH = 97
+
+# Official HPKE test vectors, base mode (mode 0), KDF HKDF-SHA512 (0x0003), AEAD AES-256-GCM (0x0002), for
+# DHKEM(P-256, HKDF-SHA256) (0x0010) and DHKEM(P-521, HKDF-SHA512) (0x0012). The file has no vector for
+# DHKEM(P-384) (0x0011); the P-384 suite is checked against cryptography's HPKE and the vcert (Go) fix below.
+# Source: https://github.com/cfrg/draft-irtf-cfrg-hpke/blob/5f503c564da00b0687b3de75f1dfbdfc4079ad31/test-vectors.json
+_HPKE_OFFICIAL_VECTORS = [
+    {
+        'kem_id': 0x0010,
+        'info': "4f6465206f6e2061204772656369616e2055726e",
+        'skEm': "109449871ed61c0fdd8cecdc56be12fd6f946e13c5c7a863903c592e022904cc",
+        'skRm': "9648e8711e9b6cb12dc19abf9da350cf61c3669c017b1db17bb36913b54a051d",
+        'pkRm': "0400f209b1bf3b35b405d750ef577d0b2dc81784005d1c67ff4f6d2860d7640ca379e22ac7fa105d94bc195758f4dfc0b8"
+                "2252098a8350c1bfeda8275ce4dd4262",
+        'enc': "0404dc39344526dbfa728afba96986d575811b5af199c11f821a0e603a4d191b25544a402f25364964b2c129cb417b3c1"
+               "dab4dfc0854f3084e843f731654392726",
+        'shared_secret': "fcc960a01d9bc0f30605eb29cbd3f9c2b9dab0c7083e88bb266fb17951876376",
+        'key': "490666b45bd4aece6eaab989af2e1eb1800ca326955db2be0ce31343c72efc76",
+        'base_nonce': "ad23d477d0f9ec0c12282360",
+        'aad': "436f756e742d30",
+        'pt': "4265617574792069732074727574682c20747275746820626561757479",
+        'ct': "949f58e87c39b3f55390b6a970de27dfac44aadc2fbc9d623dcde1a08b628c83ad07dbbee6aede7fcfbf955670",
+    },
+    {
+        'kem_id': 0x0012,
+        'info': "4f6465206f6e2061204772656369616e2055726e",
+        'skEm': "014784c692da35df6ecde98ee43ac425dbdd0969c0c72b42f2e708ab9d535415a8569bdacfcc0a114c85b8e3f26acf4d68"
+                "115f8c91a66178cdbd03b7bcc5291e374b",
+        'skRm': "01462680369ae375e4b3791070a7458ed527842f6a98a79ff5e0d4cbde83c27196a3916956655523a6a2556a7af62c5cad"
+                "abe2ef9da3760bb21e005202f7b2462847",
+        'pkRm': "0401b45498c1714e2dce167d3caf162e45e0642afc7ed435df7902ccae0e84ba0f7d373f646b7738bbbdca11ed91bdeae3"
+                "cdcba3301f2457be452f271fa6837580e661012af49583a62e48d44bed350c7118c0d8dc861c238c72a2bda17f64704f"
+                "464b57338e7f40b60959480c0e58e6559b190d81663ed816e523b6b6a418f66d2451ec64",
+        'enc': "040138b385ca16bb0d5fa0c0665fbbd7e69e3ee29f63991d3e9b5fa740aab8900aaeed46ed73a49055758425a0ce36507c"
+               "54b29cc5b85a5cee6bae0cf1c21f2731ece2013dc3fb7c8d21654bb161b463962ca19e8c654ff24c94dd2898de12051f1e"
+               "d0692237fb02b2f8d1dc1c73e9b366b529eb436e98a996ee522aef863dd5739d2f29b0",
+        'shared_secret': "776ab421302f6eff7d7cb5cb1adaea0cd50872c71c2d63c30c4f1d5e43653336fef33b103c67e7a98add2d3b66e2fd"
+                         "a95b5b2a667aa9dac7e59cc1d46d30e818",
+        'key': "751e346ce8f0ddb2305c8a2a85c70d5cf559c53093656be636b9406d4d7d1b70",
+        'base_nonce': "55ff7a7d739c69f44b25447b",
+        'aad': "436f756e742d30",
+        'pt': "4265617574792069732074727574682c20747275746820626561757479",
+        'ct': "170f8beddfe949b75ef9c387e201baf4132fa7374593dfafa90768788b7b2b200aafcc6d80ea4c795a7c5b841a",
+    },
+]
+
+# A VSAT_HPKE value produced by the vcert (Go) fix, util.EncryptForEdgeKey from vcert commit 9b77e16, for a
+# P-384 key pair generated for this fixture only (it protects nothing). It was made once with a small Go
+# program that generates the key pair, calls EncryptForEdgeKey(plaintext, key, "VSAT_HPKE", companyID) and
+# prints the private scalar and the result.
+_GO_FIXTURE_PRIVATE_KEY_HEX = ("1893bacd6bfdfce22fa7b0437005dbeb83e5390a0f68297935b6a5d34f7adfa43baf66635e911c0591b3a5"
+                               "10d8f2d38d")
+_GO_FIXTURE_COMPANY_ID = "5c8f6a1e-2b3d-11ee-8000-000000000001"
+_GO_FIXTURE_PLAINTEXT = b"go-fixture-key-passphrase"
+_GO_FIXTURE_CIPHERTEXT_B64 = ("BLlOzjbUs1CbLicyDeWH83uMRA98dPzKs2YnFICqSURTWEqEADdpvLgIHXi4s0Gyy8aO55u6JqP6iSDep3Oyh"
+                              "ycVVWjrz3MnqUfXxaHY+KsyucwxYCPpnUIvophS/2SCNnwcloF21A5mX8fngp0HoWe2t4vKAcMy0HBFBeOnku3o"
+                              "F8AOm2ywF3Xs")
+
+# Test-side HPKE receiver (RFC 9180 base mode, HKDF-SHA512, AES-256-GCM), written separately from the SDK's
+# sender: HKDF is done with HMAC directly. The official vectors check it (test_hpke_official_vectors_...).
+_TEST_DHKEMS = {  # kem_id: (curve, hash of the DHKEM's HKDF, Nsecret)
+    0x0010: (ec.SECP256R1, hashes.SHA256, 32),
+    0x0011: (ec.SECP384R1, hashes.SHA384, 48),
+    0x0012: (ec.SECP521R1, hashes.SHA512, 64),
+}
+_TEST_KDF_ID = 0x0003
+_TEST_AEAD_ID = 0x0002
+
+
+def _test_hmac(hash_cls, key, data):
+    h = hmac.HMAC(key, hash_cls())
+    h.update(data)
+    return h.finalize()
+
+
+def _test_labeled_extract(hash_cls, suite_id, salt, label, ikm):
+    return _test_hmac(hash_cls, salt, b"HPKE-v1" + suite_id + label + ikm)
+
+
+def _test_labeled_expand(hash_cls, suite_id, prk, label, info, length):
+    labeled_info = length.to_bytes(2, 'big') + b"HPKE-v1" + suite_id + label + info
+    output, block, counter = b"", b"", 1
+    while len(output) < length:
+        block = _test_hmac(hash_cls, prk, block + labeled_info + bytes([counter]))
+        output += block
+        counter += 1
+    return output[:length]
+
+
+def _hpke_receiver_secrets(kem_id, private_key, enc, info):
+    """DHKEM Decap and the base-mode KeySchedule: returns (shared_secret, key, base_nonce)."""
+    curve, kem_hash, secret_length = _TEST_DHKEMS[kem_id]
+    kem_suite_id = b"KEM" + kem_id.to_bytes(2, 'big')
+    ephemeral_public_key = ec.EllipticCurvePublicKey.from_encoded_point(curve(), enc)
+    dh = private_key.exchange(ec.ECDH(), ephemeral_public_key)
+    pk_rm = private_key.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+    eae_prk = _test_labeled_extract(kem_hash, kem_suite_id, b"", b"eae_prk", dh)
+    shared_secret = _test_labeled_expand(kem_hash, kem_suite_id, eae_prk, b"shared_secret", enc + pk_rm,
+                                         secret_length)
+
+    suite_id = (b"HPKE" + kem_id.to_bytes(2, 'big') + _TEST_KDF_ID.to_bytes(2, 'big')
+                + _TEST_AEAD_ID.to_bytes(2, 'big'))
+    psk_id_hash = _test_labeled_extract(hashes.SHA512, suite_id, b"", b"psk_id_hash", b"")
+    info_hash = _test_labeled_extract(hashes.SHA512, suite_id, b"", b"info_hash", info)
+    context = b"\x00" + psk_id_hash + info_hash
+    secret = _test_labeled_extract(hashes.SHA512, suite_id, shared_secret, b"secret", b"")
+    key = _test_labeled_expand(hashes.SHA512, suite_id, secret, b"key", context, 32)
+    base_nonce = _test_labeled_expand(hashes.SHA512, suite_id, secret, b"base_nonce", context, 12)
+    return shared_secret, key, base_nonce
+
+
+def _hpke_base_open(private_key, enc, info, aad, ciphertext, kem_id=0x0011):
+    """Opens the first message of an HPKE base-mode context (sequence 0). Raises InvalidTag on failure."""
+    _, key, base_nonce = _hpke_receiver_secrets(kem_id, private_key, enc, info)
+    return AESGCM(key).decrypt(base_nonce, ciphertext, aad)
+
+
+def _open_vsat_hpke(private_key, value_b64, company_id):
+    """Decrypts a VSAT_HPKE value the way a VSatellite does: base64(enc || ciphertext), company ID as info and aad."""
+    raw = base64.b64decode(value_b64)
+    info = company_id.encode('utf-8')
+    return _hpke_base_open(private_key, raw[:_P384_ENC_LENGTH], info, info, raw[_P384_ENC_LENGTH:])
+
+
+def _open_sealed_box(private_key, value_b64):
+    return SealedBox(private_key).decrypt(base64.b64decode(value_b64))
+
+
+def _b64(data):
+    return base64.b64encode(data).decode('utf-8')
+
+
+def _uncompressed_public_bytes(private_key):
+    return private_key.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+
+
+def _ed25519_edge_key_response(nacl_private_key, algorithm="ED25519"):
+    response = {'key': _b64(bytes(nacl_private_key.public_key)), 'companyId': _TEST_COMPANY_ID}
+    if algorithm is not None:
+        response['keyAlgorithm'] = algorithm
+    return response
+
+
+def _vsat_hpke_edge_key_response(p384_private_key, company_id=_TEST_COMPANY_ID):
+    return {'key': _b64(_uncompressed_public_bytes(p384_private_key)), 'keyAlgorithm': "VSAT_HPKE",
+            'companyId': company_id}
+
+
+class TestEdgeEncryption(unittest.TestCase):
+
+    # -- ED25519: NaCl sealed box ---------------------------------------------------------------------
+
+    def test_ed25519_roundtrip(self):
+        private_key = PrivateKey.generate()
+        edge_key = EdgeEncryptionKey(_ed25519_edge_key_response(private_key))
+
+        value = encrypt_for_edge_key(b"s3cret", edge_key)
+
+        self.assertEqual(_open_sealed_box(private_key, value), b"s3cret")
+
+    def test_missing_algorithm_uses_nacl(self):
+        private_key = PrivateKey.generate()
+
+        # All three fields of the response are read.
+        full = EdgeEncryptionKey(_ed25519_edge_key_response(private_key))
+        self.assertEqual(full.key, _b64(bytes(private_key.public_key)))
+        self.assertEqual(full.key_algorithm, "ED25519")
+        self.assertEqual(full.company_id, _TEST_COMPANY_ID)
+
+        # Older responses have no keyAlgorithm (or an empty one); those keys are ED25519.
+        for response in (_ed25519_edge_key_response(private_key, algorithm=None),
+                         _ed25519_edge_key_response(private_key, algorithm="")):
+            edge_key = EdgeEncryptionKey(response)
+            value = encrypt_for_edge_key(b"s3cret", edge_key)
+            self.assertEqual(_open_sealed_box(private_key, value), b"s3cret")
+
+    # -- VSAT_HPKE: HPKE with the company ID as info and additional data ------------------------------
+
+    def test_vsat_hpke_roundtrip(self):
+        private_key = ec.generate_private_key(ec.SECP384R1())
+        edge_key = EdgeEncryptionKey(_vsat_hpke_edge_key_response(private_key))
+
+        value = encrypt_for_edge_key(b"s3cret", edge_key)
+
+        raw = base64.b64decode(value)
+        self.assertEqual(raw[0], 0x04)  # enc is an uncompressed P-384 point
+        self.assertEqual(len(raw), _P384_ENC_LENGTH + len(b"s3cret") + 16)  # enc || ciphertext || tag
+        self.assertEqual(_open_vsat_hpke(private_key, value, _TEST_COMPANY_ID), b"s3cret")
+
+    def test_vsat_hpke_wrong_company_fails(self):
+        private_key = ec.generate_private_key(ec.SECP384R1())
+        edge_key = EdgeEncryptionKey(_vsat_hpke_edge_key_response(private_key))
+
+        value = encrypt_for_edge_key(b"s3cret", edge_key)
+
+        with self.assertRaises(InvalidTag):
+            _open_vsat_hpke(private_key, value, "another-company")
+
+    def test_empty_passphrase_both_algorithms(self):
+        nacl_private_key = PrivateKey.generate()
+        ed25519_value = encrypt_for_edge_key(b"", EdgeEncryptionKey(_ed25519_edge_key_response(nacl_private_key)))
+        self.assertEqual(_open_sealed_box(nacl_private_key, ed25519_value), b"")
+
+        p384_private_key = ec.generate_private_key(ec.SECP384R1())
+        hpke_value = encrypt_for_edge_key(b"", EdgeEncryptionKey(_vsat_hpke_edge_key_response(p384_private_key)))
+        self.assertEqual(_open_vsat_hpke(p384_private_key, hpke_value, _TEST_COMPANY_ID), b"")
+
+    def test_vsat_hpke_fresh_ephemeral_key_per_encryption(self):
+        # Each encryption must use a fresh one-time key: reusing it would reuse the AES-GCM key and nonce.
+        private_key = ec.generate_private_key(ec.SECP384R1())
+        edge_key = EdgeEncryptionKey(_vsat_hpke_edge_key_response(private_key))
+        info = _TEST_COMPANY_ID.encode('utf-8')
+
+        first = encrypt_for_edge_key(b"s3cret", edge_key)
+        second = encrypt_for_edge_key(b"s3cret", edge_key)
+
+        self.assertNotEqual(first, second)
+        first_raw, second_raw = base64.b64decode(first), base64.b64decode(second)
+        first_enc, second_enc = first_raw[:_P384_ENC_LENGTH], second_raw[:_P384_ENC_LENGTH]
+        self.assertEqual(len(first_enc), _P384_ENC_LENGTH)
+        self.assertEqual(len(second_enc), _P384_ENC_LENGTH)
+        self.assertNotEqual(first_enc, second_enc)
+        for enc, raw in ((first_enc, first_raw), (second_enc, second_raw)):
+            self.assertEqual(_hpke_base_open(private_key, enc, info, info, raw[_P384_ENC_LENGTH:]), b"s3cret")
+
+    # -- HPKE correctness -----------------------------------------------------------------------------
+
+    def test_hpke_official_vectors_p256_p521_sha512_aes256gcm(self):
+        for v in _HPKE_OFFICIAL_VECTORS:
+            with self.subTest(kem_id=hex(v['kem_id'])):
+                curve, kem_hash, secret_length = _TEST_DHKEMS[v['kem_id']]
+                suite = _HpkeSuite(kem_id=v['kem_id'], curve=curve, kem_hash=kem_hash,
+                                   kem_secret_length=secret_length, kdf_id=0x0003, kdf_hash=hashes.SHA512,
+                                   aead_id=0x0002, key_length=32, nonce_length=12)
+                ephemeral_key = ec.derive_private_key(int(v['skEm'], 16), curve())
+                recipient_key = ec.derive_private_key(int(v['skRm'], 16), curve())
+                recipient_public_key = ec.EllipticCurvePublicKey.from_encoded_point(curve(),
+                                                                                    bytes.fromhex(v['pkRm']))
+                self.assertEqual(_uncompressed_public_bytes(recipient_key).hex(), v['pkRm'])
+
+                # The SDK's sender reproduces enc and the first ciphertext byte for byte.
+                enc, ct = _hpke_base_seal(suite, recipient_public_key, bytes.fromhex(v['info']),
+                                          bytes.fromhex(v['aad']), bytes.fromhex(v['pt']),
+                                          ephemeral_private_key=ephemeral_key)
+                self.assertEqual(enc.hex(), v['enc'])
+                self.assertEqual(ct.hex(), v['ct'])
+
+                # The test-side receiver derives the same secrets and opens the vector's ciphertext.
+                shared_secret, key, base_nonce = _hpke_receiver_secrets(v['kem_id'], recipient_key,
+                                                                        bytes.fromhex(v['enc']),
+                                                                        bytes.fromhex(v['info']))
+                self.assertEqual(shared_secret.hex(), v['shared_secret'])
+                self.assertEqual(key.hex(), v['key'])
+                self.assertEqual(base_nonce.hex(), v['base_nonce'])
+                self.assertEqual(_hpke_base_open(recipient_key, bytes.fromhex(v['enc']), bytes.fromhex(v['info']),
+                                                 bytes.fromhex(v['aad']), bytes.fromhex(v['ct']),
+                                                 kem_id=v['kem_id']).hex(), v['pt'])
+
+    def test_hpke_p384_decrypts_with_cryptography_suite(self):
+        private_key = ec.generate_private_key(ec.SECP384R1())
+        info = _TEST_COMPANY_ID.encode('utf-8')
+
+        # cryptography's single-shot HPKE uses empty additional data, so seal with aad=b"" here.
+        enc, ct = _hpke_base_seal(_HPKE_P384_SHA512_AES256GCM, private_key.public_key(), info, b"", b"s3cret")
+
+        suite = hpke.Suite(hpke.KEM.P384, hpke.KDF.HKDF_SHA512, hpke.AEAD.AES_256_GCM)
+        self.assertEqual(suite.decrypt(enc + ct, private_key, info=info), b"s3cret")
+
+    def test_hpke_go_fixture_decrypts(self):
+        private_key = ec.derive_private_key(int(_GO_FIXTURE_PRIVATE_KEY_HEX, 16), ec.SECP384R1())
+
+        plaintext = _open_vsat_hpke(private_key, _GO_FIXTURE_CIPHERTEXT_B64, _GO_FIXTURE_COMPANY_ID)
+
+        self.assertEqual(plaintext, _GO_FIXTURE_PLAINTEXT)
+
+    # -- Unusable edge keys ---------------------------------------------------------------------------
+
+    def _assert_rejected(self, response, *message_parts):
+        with self.assertRaises(EdgeEncryptionKeyError) as ctx:
+            encrypt_for_edge_key(b"s3cret", EdgeEncryptionKey(response))
+        self.assertIsInstance(ctx.exception, VenafiError)
+        for part in message_parts:
+            self.assertIn(part, str(ctx.exception))
+
+    def test_unknown_algorithm_rejected(self):
+        response = {'key': _b64(bytes(32)), 'keyAlgorithm': "RSA", 'companyId': _TEST_COMPANY_ID}
+        self._assert_rejected(response, "unsupported VSatellite encryption key algorithm", "RSA")
+
+    def test_ed25519_wrong_size_rejected(self):
+        p384_key = ec.generate_private_key(ec.SECP384R1())
+        response = {'key': _b64(_uncompressed_public_bytes(p384_key)), 'keyAlgorithm': "ED25519"}
+        self._assert_rejected(response, "has 97 bytes, ED25519 needs 32")
+
+    def test_vsat_hpke_wrong_size_rejected(self):
+        response = {'key': _b64(bytes(PrivateKey.generate().public_key)), 'keyAlgorithm': "VSAT_HPKE",
+                    'companyId': _TEST_COMPANY_ID}
+        self._assert_rejected(response, "has 32 bytes, VSAT_HPKE needs 97")
+
+    def test_vsat_hpke_missing_company_rejected(self):
+        p384_key = ec.generate_private_key(ec.SECP384R1())
+        for company_id in (None, ""):
+            with self.subTest(company_id=company_id):
+                response = _vsat_hpke_edge_key_response(p384_key, company_id=company_id)
+                self._assert_rejected(response, "has no company ID", "VSAT_HPKE")
+        response = _vsat_hpke_edge_key_response(p384_key)
+        del response['companyId']
+        self._assert_rejected(response, "has no company ID", "VSAT_HPKE")
+
+    def test_vsat_hpke_invalid_point_rejected(self):
+        not_on_curve = b"\x04" + bytes(_P384_ENC_LENGTH - 1)
+        response = {'key': _b64(not_on_curve), 'keyAlgorithm': "VSAT_HPKE", 'companyId': _TEST_COMPANY_ID}
+        self._assert_rejected(response, "invalid VSAT_HPKE VSatellite encryption key")
+
+    def test_invalid_base64_rejected(self):
+        response = {'key': "not base64!", 'keyAlgorithm': "ED25519"}
+        self._assert_rejected(response, "failed to decode the VSatellite encryption key")
+
+    # -- retrieve_cert on CM SaaS and NGTS (mocked HTTP) ----------------------------------------------
+
+    @staticmethod
+    def _connections():
+        return [
+            ("CloudConnection", TestLocalMethods._cloud_conn()),
+            ("NGTSConnection", TestLocalMethods._ngts_conn(access_token='t', token_url=None)),
+        ]
+
+    @staticmethod
+    def _service_request(key_password="s3cret"):
+        req = CertificateRequest(common_name="x.example.com", csr_origin=CSR_ORIGIN_SERVICE)
+        req.id = "req-1"
+        req.key_password = key_password
+        return req
+
+    @staticmethod
+    def _fake_get(cert_details, edge_key_response=None):
+        """A _get that answers the retrieve_cert calls for request req-1 / certificate cert-1 / dekHash dek-1."""
+        calls = []
+        responses = {
+            URLS.CERTIFICATE_STATUS.format("req-1"): {'status': "ISSUED", 'certificateIds': ["cert-1"],
+                                                      'subjectDN': "CN=x.example.com"},
+            URLS.CERTIFICATE_BY_ID.format("cert-1"): cert_details,
+        }
+        if edge_key_response is not None:
+            responses[URLS.DEK_PUBLIC_KEY.format("dek-1")] = edge_key_response
+
+        def fake_get(url, params=None):
+            calls.append(url)
+            if url in responses:
+                return HTTPStatus.OK, responses[url]
+            if url.startswith(URLS.CERTIFICATE_RETRIEVE.format("cert-1")):
+                return HTTPStatus.OK, pkcs12_plain_cert
+            raise AssertionError(f"unexpected GET {url}")
+
+        return fake_get, calls
+
+    def _retrieve(self, conn, req, cert_details, edge_key_response=None):
+        """Runs retrieve_cert with mocked HTTP; returns (result, the GET URLs, the _post mock)."""
+        fake_get, calls = self._fake_get(cert_details, edge_key_response)
+        with mock.patch.object(conn, '_get', side_effect=fake_get), \
+                mock.patch.object(conn, '_post', return_value=(HTTPStatus.OK, b'zipdata')) as post, \
+                mock.patch('vcert.connection_cloud.zip_to_pem', return_value=("CERT", ["CHAIN"], "KEY")):
+            result = conn.retrieve_cert(req)
+        return result, calls, post
+
+    def test_retrieve_cert_cloud_and_ngts_both_algorithms(self):
+        # Regression: a VSAT_HPKE edge key made retrieval fail with
+        # "The public key must be exactly 32 bytes long".
+        for conn_name, conn in self._connections():
+            nacl_private_key = PrivateKey.generate()
+            p384_private_key = ec.generate_private_key(ec.SECP384R1())
+            cases = [
+                ("ED25519", _ed25519_edge_key_response(nacl_private_key),
+                 lambda value, key=nacl_private_key: _open_sealed_box(key, value)),
+                ("VSAT_HPKE", _vsat_hpke_edge_key_response(p384_private_key),
+                 lambda value, key=p384_private_key: _open_vsat_hpke(key, value, _TEST_COMPANY_ID)),
+            ]
+            for algorithm, edge_key_response, open_value in cases:
+                with self.subTest(connection=conn_name, algorithm=algorithm):
+                    result, calls, post = self._retrieve(conn, self._service_request(), {'dekHash': "dek-1"},
+                                                         edge_key_response)
+
+                    self.assertIn(URLS.DEK_PUBLIC_KEY.format("dek-1"), calls)
+                    post.assert_called_once()
+                    self.assertEqual(post.call_args[0][0], URLS.CERTIFICATE_KEYSTORE_BY_ID.format("cert-1"))
+                    sent = post.call_args[1]['data']['encryptedPrivateKeyPassphrase']
+                    self.assertEqual(open_value(sent), b"s3cret")
+                    self.assertIsInstance(result, Certificate)
+                    self.assertEqual((result.cert, result.chain, result.key), ("CERT", ["CHAIN"], "KEY"))
+
+    def test_retrieve_cert_bad_edge_key_sends_nothing(self):
+        bad_key = {'key': _b64(bytes(PrivateKey.generate().public_key)), 'keyAlgorithm': "VSAT_HPKE",
+                   'companyId': _TEST_COMPANY_ID}
+        for conn_name, conn in self._connections():
+            with self.subTest(connection=conn_name):
+                fake_get, calls = self._fake_get({'dekHash': "dek-1"}, bad_key)
+                with mock.patch.object(conn, '_get', side_effect=fake_get), \
+                        mock.patch.object(conn, '_post') as post:
+                    with self.assertRaises(EdgeEncryptionKeyError) as ctx:
+                        conn.retrieve_cert(self._service_request())
+                self.assertIsInstance(ctx.exception, VenafiError)
+                self.assertIn("has 32 bytes, VSAT_HPKE needs 97", str(ctx.exception))
+                post.assert_not_called()  # no keystore request
+
+    def test_retrieve_cert_missing_edge_key_rejected(self):
+        # Like the vcert (Go) fix: a certificate with a dekHash has a service generated private key, so an
+        # edge key response without a usable key fails instead of returning the certificate without its key.
+        for conn_name, conn in self._connections():
+            for edge_key_response in ({'keyAlgorithm': "ED25519", 'companyId': _TEST_COMPANY_ID},
+                                      {'key': "", 'keyAlgorithm': "ED25519", 'companyId': _TEST_COMPANY_ID}):
+                with self.subTest(connection=conn_name, key=edge_key_response.get('key')):
+                    fake_get, calls = self._fake_get({'dekHash': "dek-1"}, edge_key_response)
+                    with mock.patch.object(conn, '_get', side_effect=fake_get), \
+                            mock.patch.object(conn, '_post') as post:
+                        with self.assertRaises(EdgeEncryptionKeyError) as ctx:
+                            conn.retrieve_cert(self._service_request())
+                    self.assertIn("has 0 bytes, ED25519 needs 32", str(ctx.exception))
+                    post.assert_not_called()  # no keystore request
+                    self.assertFalse(any(url.startswith(URLS.CERTIFICATE_RETRIEVE.format("cert-1"))
+                                         for url in calls))  # no PEM download
+
+    def test_retrieve_cert_without_dek_hash_unchanged(self):
+        for conn_name, conn in self._connections():
+            with self.subTest(connection=conn_name):
+                req = CertificateRequest(common_name="x.example.com")
+                req.id = "req-1"
+                result, calls, post = self._retrieve(conn, req, {'id': "cert-1"})
+
+                self.assertFalse(any("edgeencryptionkeys" in url for url in calls))  # no edge key request
+                self.assertTrue(any(url.startswith(URLS.CERTIFICATE_RETRIEVE.format("cert-1")) for url in calls))
+                post.assert_not_called()
+                self.assertEqual(result.cert, pkcs12_plain_cert)
