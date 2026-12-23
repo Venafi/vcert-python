@@ -1652,6 +1652,24 @@ class TestEdgeEncryption(unittest.TestCase):
         hpke_value = encrypt_for_edge_key(b"", EdgeEncryptionKey(_vsat_hpke_edge_key_response(p384_private_key)))
         self.assertEqual(_open_vsat_hpke(p384_private_key, hpke_value, _TEST_COMPANY_ID), b"")
 
+    def test_vsat_hpke_fresh_ephemeral_key_per_encryption(self):
+        # Each encryption must use a fresh one-time key: reusing it would reuse the AES-GCM key and nonce.
+        private_key = ec.generate_private_key(ec.SECP384R1())
+        edge_key = EdgeEncryptionKey(_vsat_hpke_edge_key_response(private_key))
+        info = _TEST_COMPANY_ID.encode('utf-8')
+
+        first = encrypt_for_edge_key(b"s3cret", edge_key)
+        second = encrypt_for_edge_key(b"s3cret", edge_key)
+
+        self.assertNotEqual(first, second)
+        first_raw, second_raw = base64.b64decode(first), base64.b64decode(second)
+        first_enc, second_enc = first_raw[:_P384_ENC_LENGTH], second_raw[:_P384_ENC_LENGTH]
+        self.assertEqual(len(first_enc), _P384_ENC_LENGTH)
+        self.assertEqual(len(second_enc), _P384_ENC_LENGTH)
+        self.assertNotEqual(first_enc, second_enc)
+        for enc, raw in ((first_enc, first_raw), (second_enc, second_raw)):
+            self.assertEqual(_hpke_base_open(private_key, enc, info, info, raw[_P384_ENC_LENGTH:]), b"s3cret")
+
     # -- HPKE correctness -----------------------------------------------------------------------------
 
     def test_hpke_official_vectors_p256_p521_sha512_aes256gcm(self):
